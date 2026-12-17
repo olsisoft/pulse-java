@@ -8,7 +8,11 @@ import java.util.Optional;
  *
  * <p>Carries the {@link #retryAfterSeconds()} value the server advises waiting
  * before retrying, parsed from either the JSON body ({@code retryAfterSeconds}
- * field) or the {@code Retry-After} HTTP header, whichever is present.
+ * field) or the {@code Retry-After} HTTP header (numeric delay or HTTP-date).
+ * Valid nonnegative body advice takes priority, including zero. Positive
+ * fractions are rounded up to whole seconds; unusable or unrepresentable
+ * advice is absent. With retries enabled, advice exceeding the configured
+ * retryMaxBackoff is propagated immediately, without waiting or retrying.
  *
  * <p>Typical usage:
  *
@@ -28,7 +32,8 @@ public class PulseRateLimitException extends PulseApiException {
     public PulseRateLimitException(int statusCode, String path, Map<String, Object> body,
                                    Integer retryAfterSeconds) {
         super(statusCode, path, body);
-        this.retryAfterSeconds = retryAfterSeconds;
+        this.retryAfterSeconds = retryAfterSeconds != null && retryAfterSeconds >= 0
+                ? retryAfterSeconds : null;
     }
 
     public Optional<Integer> retryAfterSeconds() {
