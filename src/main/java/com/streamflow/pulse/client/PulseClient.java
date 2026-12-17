@@ -2,6 +2,7 @@ package com.streamflow.pulse.client;
 
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.streamflow.pulse.client.exceptions.PulseApiException;
 import com.streamflow.pulse.client.exceptions.PulseAuthException;
 import com.streamflow.pulse.client.exceptions.PulseClientException;
@@ -10,11 +11,18 @@ import com.streamflow.pulse.client.exceptions.PulseRateLimitException;
 import com.streamflow.pulse.client.exceptions.PulseValidationException;
 
 import java.io.IOException;
+import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.time.Clock;
 import java.time.Duration;
+import java.time.ZonedDateTime;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
+import java.util.function.LongConsumer;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -93,6 +101,9 @@ public final class PulseClient implements AutoCloseable {
     private final int maxRetries;
     private final long retryBackoffMs;
     private final long retryMaxBackoffMs;
+    private final Duration retryMaxBackoff;
+    private final Clock clock;
+    private final LongConsumer retryWait;
     private final Set<Integer> retryOnStatus;
     private final boolean retryNonIdempotent;
 
@@ -113,6 +124,13 @@ public final class PulseClient implements AutoCloseable {
     private final StreamsResource streams;
 
     private PulseClient(Builder b) {
+        this(b, Clock.systemUTC(), PulseClient::sleepMs);
+    }
+
+    // Non-public seams keep retry tests independent of wall time and sleeping.
+    PulseClient(Builder b, Clock clock, LongConsumer retryWait) {
+        this.clock = Objects.requireNonNull(clock);
+        this.retryWait = Objects.requireNonNull(retryWait);
         this.baseUrl = stripTrailingSlash(Objects.requireNonNull(b.baseUrl, "baseUrl is required"));
         this.token = b.token;
         this.timeout = b.timeout != null ? b.timeout : DEFAULT_TIMEOUT;
@@ -125,6 +143,7 @@ public final class PulseClient implements AutoCloseable {
         this.maxRetries = Math.max(0, b.maxRetries);
         this.retryBackoffMs = b.retryBackoffMs;
         this.retryMaxBackoffMs = b.retryMaxBackoffMs;
+        this.retryMaxBackoff = b.retryMaxBackoff;
         this.retryOnStatus = b.retryOnStatus;
         this.retryNonIdempotent = b.retryNonIdempotent;
         this.auth = new AuthResource(this);
@@ -252,7 +271,9 @@ public final class PulseClient implements AutoCloseable {
                 if (delayMs == null) {
                     throw e;
                 }
-                sleepMs(delayMs);
+                if (delayMs > 0) {
+                    retryWait.accept(delayMs);
+                }
                 attempt++;
             }
         }
@@ -266,7 +287,14 @@ public final class PulseClient implements AutoCloseable {
      */
     private Long retryDelayMs(String method, PulseClientException e, int attempt) {
         if (e instanceof PulseRateLimitException rle) {
-            return rle.retryAfterSeconds().map(s -> (long) s * 1000L).orElseGet(() -> backoffMs(attempt));
+            if (rle.retryAfterSeconds().isPresent()) {
+                Duration advice = Duration.ofSeconds(rle.retryAfterSeconds().get());
+                if (advice.compareTo(retryMaxBackoff) > 0) {
+                    return null; // propagate this response unchanged; never clip server advice
+                }
+                return advice.toMillis(); // Integer seconds fit safely in long milliseconds
+            }
+            return backoffMs(attempt);
         }
         boolean idempotent = IDEMPOTENT.contains(method.toUpperCase(Locale.ROOT)) || retryNonIdempotent;
         if (!idempotent) {
@@ -476,7 +504,11 @@ public final class PulseClient implements AutoCloseable {
         Map<String, Object> parsedBody = null;
         if (responseBody != null && !responseBody.isEmpty()) {
             try {
-                parsedBody = mapper.readValue(responseBody, MAP_TYPE);
+                parsedBody = status == 429
+                        ? mapper.readerFor(MAP_TYPE)
+                                .with(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS)
+                                .readValue(responseBody)
+                        : mapper.readValue(responseBody, MAP_TYPE);
             } catch (IOException ignored) {
                 // Body was not JSON — wrap as a single "error" field so callers
                 // still get something useful out of getBody().
@@ -494,25 +526,53 @@ public final class PulseClient implements AutoCloseable {
             case 400:
                 return new PulseValidationException(status, path, parsedBody);
             case 429: {
-                Integer retryAfter = null;
-                if (parsedBody != null) {
-                    Object v = parsedBody.get("retryAfterSeconds");
-                    if (v instanceof Number n) retryAfter = n.intValue();
-                }
+                Integer retryAfter = normalizedBodyAdvice(parsedBody);
                 if (retryAfter == null) {
-                    Optional<String> header = response.headers().firstValue("Retry-After");
-                    if (header.isPresent()) {
-                        try {
-                            retryAfter = Integer.parseInt(header.get().trim());
-                        } catch (NumberFormatException ignored) {
-                            // not an integer (HTTP-date form) — leave as null
-                        }
-                    }
+                    retryAfter = response.headers().firstValue("Retry-After")
+                            .map(this::normalizedHeaderAdvice).orElse(null);
                 }
                 return new PulseRateLimitException(status, path, parsedBody, retryAfter);
             }
             default:
                 return new PulseApiException(status, path, parsedBody);
+        }
+    }
+
+    private static Integer normalizedBodyAdvice(Map<String, Object> body) {
+        Object value = body == null ? null : body.get("retryAfterSeconds");
+        if (!(value instanceof Number)) {
+            return null;
+        }
+        try {
+            BigDecimal seconds = new BigDecimal(value.toString());
+            if (seconds.signum() < 0 || seconds.compareTo(BigDecimal.valueOf(Integer.MAX_VALUE)) > 0) {
+                return null;
+            }
+            return seconds.setScale(0, RoundingMode.CEILING).intValueExact();
+        } catch (NumberFormatException | ArithmeticException ignored) {
+            return null;
+        }
+    }
+
+    private Integer normalizedHeaderAdvice(String header) {
+        String value = header.trim();
+        if (value.matches("[0-9]+")) {
+            try {
+                return Integer.valueOf(value);
+            } catch (NumberFormatException ignored) {
+                return null;
+            }
+        }
+        try {
+            Duration remaining = Duration.between(clock.instant(),
+                    ZonedDateTime.parse(value, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant());
+            if (remaining.isNegative() || remaining.isZero()) {
+                return 0;
+            }
+            long seconds = remaining.getSeconds() + (remaining.getNano() == 0 ? 0 : 1);
+            return seconds <= Integer.MAX_VALUE ? (int) seconds : null;
+        } catch (DateTimeParseException | ArithmeticException ignored) {
+            return null;
         }
     }
 
@@ -1337,6 +1397,7 @@ public final class PulseClient implements AutoCloseable {
         private int maxRetries = 0;
         private long retryBackoffMs = 200;
         private long retryMaxBackoffMs = 10_000;
+        private Duration retryMaxBackoff = Duration.ofSeconds(10);
         private Set<Integer> retryOnStatus = Set.of(502, 503, 504);
         private boolean retryNonIdempotent = false;
 
@@ -1395,9 +1456,15 @@ public final class PulseClient implements AutoCloseable {
             return this;
         }
 
-        /** Per-attempt backoff cap (default 10s). */
+        /**
+         * Per-attempt backoff cap (default 10s). Normalized nonnegative 429 advice
+         * is rounded up to whole seconds. Advice exceeding this cap causes the
+         * response's PulseRateLimitException to be thrown immediately, with the
+         * full advice preserved, without waiting or retrying. Zero retries immediately.
+         */
         public Builder retryMaxBackoff(Duration maxBackoff) {
             this.retryMaxBackoffMs = maxBackoff.toMillis();
+            this.retryMaxBackoff = maxBackoff;
             return this;
         }
 
